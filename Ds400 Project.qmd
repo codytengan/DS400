@@ -1,0 +1,254 @@
+---
+title: "DS400 Project"
+format: html
+editor: visual
+---
+
+## Quarto
+
+```{r}
+load("tedsd_puf_2024.rdata")
+```
+
+```{r}
+library(shiny)
+library(tidyverse)
+library(rstanarm)
+
+SUBS <- c("2" = "Alcohol", "3" = "Cocaine/crack", "4" = "Marijuana/hashish", "5" = "Heroin",
+          "6" = "Non-prescription methadone", "7" = "Other opiates/synthetics", "8" = "PCP",
+          "9" = "Other hallucinogens", "10" = "Methamphetamine/speed", "11" = "Other amphetamines",
+          "12" = "Other stimulants", "13" = "Benzodiazepines", "14" = "Other tranquilizers",
+          "15" = "Barbiturates", "16" = "Other sedatives/hypnotics", "17" = "Inhalants",
+          "18" = "Over-the-counter medications", "19" = "Other")
+
+VAR_LABELS <- c(AGE = "Age", GENDER = "Sex", RACE = "Race", ETHNIC = "Ethnicity", EDUC = "Education",
+                EMPLOY = "Employment", LIVARAG = "Living arrangement", PRIMINC = "Income source",
+                MARSTAT = "Marital status", ARRESTS = "Arrests (past 30 days)", FRSTUSE1 = "Age at first use",
+                FREQ1 = "Frequency of use", ROUTE1 = "Route of use", NOPRIOR = "Prior treatment",
+                METHUSE = "Medication-assisted opioid therapy", VET = "Veteran status", PSOURCE = "Referral source")
+
+VAR_GROUPS <- list("Demographics" = c("AGE", "GENDER", "RACE", "ETHNIC", "MARSTAT", "VET"),
+                   "Socioeconomic" = c("EDUC", "EMPLOY", "LIVARAG", "PRIMINC"),
+                   "Substance use history" = c("FRSTUSE1", "FREQ1", "ROUTE1", "NOPRIOR", "METHUSE"),
+                   "Criminal justice & referral" = c("ARRESTS", "PSOURCE"))
+
+LEVELS <- list(
+  AGE = c("1" = "12-14", "2" = "15-17", "3" = "18-20", "4" = "21-24", "5" = "25-29", "6" = "30-34",
+          "7" = "35-39", "8" = "40-44", "9" = "45-49", "10" = "50-54", "11" = "55-64", "12" = "65+"),
+  GENDER = c("1" = "Male", "2" = "Female"),
+  RACE = c("1" = "Alaska Native", "2" = "American Indian", "3" = "Asian or Pacific Islander", "4" = "Black",
+           "5" = "White", "6" = "Asian", "7" = "Other single race", "8" = "Two or more races",
+           "9" = "Native Hawaiian/Pacific Islander"),
+  ETHNIC = c("1" = "Puerto Rican", "2" = "Mexican", "3" = "Cuban/other Hispanic", "4" = "Not Hispanic",
+             "5" = "Hispanic, origin not specified"),
+  EDUC = c("1" = "8 years or less", "2" = "9-11 years", "3" = "12 years/GED", "4" = "13-15 years", "5" = "16+ years"),
+  EMPLOY = c("1" = "Full time", "2" = "Part time", "3" = "Unemployed", "4" = "Not in labor force"),
+  LIVARAG = c("1" = "Homeless", "2" = "Dependent living", "3" = "Independent living"),
+  PRIMINC = c("1" = "Wages/salary", "2" = "Public assistance", "3" = "Retirement/disability",
+              "20" = "Other income", "21" = "No income"),
+  MARSTAT = c("1" = "Never married", "2" = "Now married", "3" = "Separated", "4" = "Divorced/widowed"),
+  ARRESTS = c("0" = "No arrests", "1" = "One arrest", "2" = "Two or more arrests"),
+  FRSTUSE1 = c("1" = "First use at 11 or younger", "2" = "First use at 12-14", "3" = "First use at 15-17",
+               "4" = "First use at 18-20", "5" = "First use at 21-24", "6" = "First use at 25-29",
+               "7" = "First use at 30+"),
+  FREQ1 = c("1" = "No use in past month", "2" = "Some use", "3" = "Daily use"),
+  ROUTE1 = c("1" = "Oral", "2" = "Smoking", "3" = "Inhalation", "4" = "Injection", "5" = "Other route"),
+  NOPRIOR = c("0" = "No prior treatment", "1" = "One or more prior episodes"),
+  METHUSE = c("1" = "Medication planned", "2" = "No medication planned"),
+  VET = c("1" = "Veteran", "2" = "Not a veteran"),
+  PSOURCE = c("1" = "Self/individual", "2" = "Substance use provider", "3" = "Other health care",
+              "4" = "School", "5" = "Employer/EAP", "6" = "Other community", "7" = "Criminal justice"))
+
+RAW <- local({
+  e <- new.env()
+  load("tedsd_puf_2024.rdata", envir = e)
+  objs <- Filter(function(o) inherits(o, "data.frame"), mget(ls(e), envir = e))
+  d <- objs[[which.max(vapply(objs, nrow, numeric(1)))]]
+  names(d) <- toupper(names(d))
+  d %>%
+    select(any_of(c("PSYPROB", "SUB1", names(VAR_LABELS)))) %>%
+    mutate(across(everything(), ~ suppressWarnings(as.integer(as.character(.x))))) %>%
+    filter(PSYPROB %in% 1:2, SUB1 %in% 2:19) %>%
+    mutate(y = as.integer(PSYPROB == 1))
+})
+VARS <- intersect(names(VAR_LABELS), names(RAW))
+DEFAULT_VARS <- intersect(c("AGE", "GENDER", "RACE", "EDUC", "EMPLOY", "LIVARAG", "ARRESTS", "FRSTUSE1", "FREQ1", "NOPRIOR"), VARS)
+
+lab <- function(v, x) {
+  m <- if (is.null(LEVELS[[v]])) rep(NA_character_, length(x)) else unname(LEVELS[[v]][as.character(x)])
+  ifelse(is.na(m), paste("code", x), m)
+}
+grouped <- function(spec, labels) Filter(length, lapply(spec, function(ids) {
+  ids <- ids[ids %in% names(labels)]; setNames(ids, labels[ids]) }))
+pct <- function(x, digits = 0) sprintf(paste0("%.", digits, "f%%"), 100 * x)
+css <- tags$head(tags$style(HTML("
+  .story { background:#eef4fb; border-left:4px solid #4C72B0; border-radius:4px; padding:10px 16px; margin-bottom:14px; }
+  .interp { background:#f2f8f0; border-left:4px solid #55A868; border-radius:4px; padding:10px 16px; margin:10px 0; }
+  .concept { background:#f7f2fb; border-left:4px solid #8B5CF6; border-radius:4px; padding:10px 16px; margin:10px 0; font-size:0.95em; }
+  .big { font-size:2.2em; font-weight:700; color:#2a5d34; line-height:1.1; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:0 16px; }
+")))
+
+ui <- fluidPage(
+  css,
+  titlePanel("Which admission characteristics predict a co-occurring disorder? TEDS-D 2024"),
+  sidebarLayout(
+    sidebarPanel(width = 3,
+                 div(class = "story", "Outcome: whether an admission has a co-occurring mental and substance use disorder (PSYPROB). ",
+                     "Pick characteristics and a substance, fit the model, then explore."),
+                 selectInput("sub", "Primary substance", c("All substances" = "all", setNames(names(SUBS), unname(SUBS)))),
+                 selectizeInput("vars", "Admission characteristics",
+                                choices = grouped(VAR_GROUPS, setNames(VAR_LABELS[VARS], VARS)),
+                                selected = DEFAULT_VARS, multiple = TRUE, options = list(plugins = list("remove_button"))),
+                 actionLink("all", "Select all"), HTML(" | "), actionLink("none", "Clear"),
+                 br(), br(),
+                 sliderInput("maxor", "Largest believable change in the odds from any single characteristic (times)",
+                             min = 1.5, max = 20, value = 5, step = 0.5),
+                 sliderInput("cap", "Admissions used (random sample)", min = 3000, max = 30000, value = 10000, step = 1000),
+                 actionButton("fit", "Fit Bayesian model", class = "btn-primary"),
+                 helpText("Fitting runs real MCMC and can take a minute or two with many characteristics.")),
+    mainPanel(width = 9,
+              uiOutput("status"),
+              tabsetPanel(
+                tabPanel("Which predict best", br(),
+                         uiOutput("impText"), plotOutput("impPlot", height = 420),
+                         div(class = "concept", strong("How to read this:"), " the score shows how much each characteristic moves the ",
+                             "predicted chance of a co-occurring disorder from one client to the next. The top characteristic is scaled ",
+                             "to 100; bars show the 90% credible range.")),
+                tabPanel("Play with a profile", br(),
+                         div(class = "concept", "Choose a value for each characteristic to describe a hypothetical client."),
+                         uiOutput("profileUI"), uiOutput("profileResult"), plotOutput("profilePlot", height = 220),
+                         h4("What would change the chance most?"),
+                         uiOutput("swingText"), plotOutput("swingPlot", height = 420))))))
+
+server <- function(input, output, session) {
+  observeEvent(input$all, updateSelectizeInput(session, "vars", selected = VARS))
+  observeEvent(input$none, updateSelectizeInput(session, "vars", selected = character(0)))
+  
+  output$status <- renderUI({
+    if (input$fit == 0) div(class = "interp", "Choose settings in the sidebar and click ", strong("Fit Bayesian model"), ".")
+  })
+  
+  R <- eventReactive(input$fit, {
+    vars <- input$vars
+    validate(need(length(vars) > 0, "Pick at least one characteristic."))
+    d <- if (input$sub == "all") RAW else filter(RAW, SUB1 == as.integer(input$sub))
+    for (v in vars) d <- d[!is.na(d[[v]]) & d[[v]] >= 0, ]
+    validate(need(nrow(d) >= 300, "Too few complete records for this selection."))
+    set.seed(84735)
+    if (nrow(d) > input$cap) d <- slice_sample(d, n = input$cap)
+    for (v in vars) {
+      tb <- sort(table(d[[v]]), decreasing = TRUE)
+      keep <- as.integer(names(tb)[tb >= max(30, 0.01 * nrow(d))])
+      d <- d[d[[v]] %in% keep, ]
+      d[[v]] <- factor(lab(v, d[[v]]), levels = lab(v, keep))
+    }
+    d <- as.data.frame(d)
+    vars <- vars[vapply(vars, function(v) nlevels(d[[v]]) > 1, logical(1))]
+    validate(need(length(vars) > 0, "Selected characteristics have only one common level here."))
+    f <- reformulate(vars, "y")
+    withProgress(message = "Running MCMC (stan_glm)...", value = 0.3, {
+      fit <- stan_glm(f, data = d, family = binomial(),
+                      prior = normal(0, log(input$maxor) / 1.96, autoscale = FALSE),
+                      prior_intercept = normal(0, 5, autoscale = FALSE),
+                      chains = 4, iter = 1500, seed = 84735, refresh = 0)
+      incProgress(0.6)
+    })
+    X <- model.matrix(f, d); M <- as.matrix(fit); cn <- colnames(X)[-1]
+    list(fit = fit, d = d, vars = vars, M = M, B = M[, cn, drop = FALSE], X = X,
+         asg = vars[attr(X, "assign")[-1]], lv = lapply(setNames(vars, vars), function(v) levels(d[[v]])),
+         base = mean(d$y), n = nrow(d))
+  })
+  
+  imp <- reactive({
+    r <- R()
+    B <- r$B[sample(nrow(r$B), min(400, nrow(r$B))), , drop = FALSE]
+    C <- cov(r$X[, -1, drop = FALSE])
+    m <- sapply(r$vars, function(v) { i <- which(r$asg == v); Bi <- B[, i, drop = FALSE]
+    sqrt(pmax(rowSums((Bi %*% C[i, i, drop = FALSE]) * Bi), 0)) })
+    top <- max(apply(m, 2, median))
+    tibble(var = colnames(m), med = 100 * apply(m, 2, median) / top,
+           lo = 100 * apply(m, 2, quantile, 0.05) / top, hi = 100 * apply(m, 2, quantile, 0.95) / top) %>%
+      mutate(label = VAR_LABELS[var]) %>% arrange(desc(med))
+  })
+  
+  output$impText <- renderUI({
+    d <- imp()
+    div(class = "interp", sprintf("Among the characteristics you chose, %s is the strongest predictor of a co-occurring disorder, followed by %s%s.",
+                                  tolower(d$label[1]), tolower(d$label[min(2, nrow(d))]),
+                                  if (nrow(d) > 2) paste0(" and ", tolower(d$label[3])) else ""))
+  })
+  output$impPlot <- renderPlot({
+    d <- imp()
+    ggplot(d, aes(reorder(label, med), med)) + geom_col(fill = "#4C72B0", alpha = 0.8) +
+      geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.25) + coord_flip() +
+      labs(x = NULL, y = "importance score (top = 100)") + theme_minimal(base_size = 14)
+  })
+  
+  output$profileUI <- renderUI({
+    r <- R()
+    div(class = "grid", lapply(r$vars, function(v)
+      selectInput(paste0("lv_", v), VAR_LABELS[[v]], choices = r$lv[[v]], selected = r$lv[[v]][1])))
+  })
+  
+  choice <- reactive({
+    r <- R()
+    vapply(r$vars, function(v) { x <- input[[paste0("lv_", v)]]; if (is.null(x)) r$lv[[v]][1] else x }, character(1))
+  })
+  eta_for <- function(r, ch, B, int) {
+    cols <- paste0(r$vars, ch); cols <- cols[cols %in% colnames(B)]
+    int + if (length(cols)) rowSums(B[, cols, drop = FALSE]) else 0
+  }
+  prof_draws <- reactive({ r <- R(); plogis(eta_for(r, choice(), r$B, r$M[, "(Intercept)"])) })
+  
+  output$profileResult <- renderUI({
+    r <- R(); p <- prof_draws(); ci <- quantile(p, c(0.05, 0.95))
+    div(class = "interp",
+        div(class = "big", pct(median(p), 1)),
+        sprintf("estimated chance of a co-occurring disorder for this client (90%% credible range %s to %s). The average in the sample is %s.",
+                pct(ci[1], 1), pct(ci[2], 1), pct(r$base, 1)))
+  })
+  output$profilePlot <- renderPlot({
+    r <- R(); p <- prof_draws()
+    ggplot(tibble(p = p), aes(p)) + geom_density(fill = "#55A868", alpha = 0.4) +
+      geom_vline(xintercept = median(p), color = "#2a5d34", linewidth = 1) +
+      geom_vline(xintercept = r$base, linetype = 2) +
+      scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+      labs(x = "chance for this client (solid = estimate, dashed = sample average)", y = NULL) +
+      theme_minimal(base_size = 13) + theme(axis.text.y = element_blank())
+  })
+  
+  swing <- reactive({
+    r <- R(); Bm <- apply(r$B, 2, median); int <- median(r$M[, "(Intercept)"]); ch <- choice()
+    now <- plogis(eta_for(r, ch, matrix(Bm, nrow = 1, dimnames = list(NULL, names(Bm))), int))
+    map_dfr(r$vars, function(v) {
+      map_dfr(r$lv[[v]], function(l) {
+        ch2 <- ch; ch2[v] <- l
+        tibble(var = v, level = l,
+               chance = plogis(eta_for(r, ch2, matrix(Bm, nrow = 1, dimnames = list(NULL, names(Bm))), int)))
+      })
+    }) %>% mutate(now = now, label = VAR_LABELS[var])
+  })
+  output$swingText <- renderUI({
+    s <- swing() %>% group_by(label) %>% summarise(lo = min(chance), hi = max(chance), now = first(now), .groups = "drop") %>%
+      mutate(range = hi - lo) %>% arrange(desc(range))
+    top <- s[1, ]
+    lv_hi <- swing() %>% filter(label == top$label) %>% slice_max(chance, n = 1) %>% pull(level)
+    lv_lo <- swing() %>% filter(label == top$label) %>% slice_min(chance, n = 1) %>% pull(level)
+    div(class = "interp", sprintf("For this client, %s matters most: moving it from \"%s\" to \"%s\" would shift the estimated chance from %s to %s (holding everything else fixed).",
+                                  tolower(top$label), lv_lo[1], lv_hi[1], pct(top$lo, 1), pct(top$hi, 1)))
+  })
+  output$swingPlot <- renderPlot({
+    s <- swing() %>% group_by(label) %>% summarise(lo = min(chance), hi = max(chance), now = first(now), .groups = "drop")
+    ggplot(s, aes(y = reorder(label, hi - lo))) +
+      geom_segment(aes(x = lo, xend = hi, yend = reorder(label, hi - lo)), linewidth = 4, color = "#4C72B0", alpha = 0.6, lineend = "round") +
+      geom_vline(aes(xintercept = now), linetype = 2) +
+      scale_x_continuous(labels = scales::percent) +
+      labs(x = "range of estimated chance across the choices for each characteristic (dashed = current client)", y = NULL) +
+      theme_minimal(base_size = 13)
+  })
+}
+
+shinyApp(ui, server)
+```
